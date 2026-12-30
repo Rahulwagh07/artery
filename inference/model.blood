@@ -1,0 +1,197 @@
+namespace artery
+
+pub struct LayerWeights {
+    pub ln1_w: Vec<f32>
+    pub ln1_b: Vec<f32>
+    pub attn_qkv_w: Vec<f32>
+    pub attn_qkv_b: Vec<f32>
+    pub attn_proj_w: Vec<f32>
+    pub attn_proj_b: Vec<f32>
+    pub ln2_w: Vec<f32>
+    pub ln2_b: Vec<f32>
+    pub mlp_fc_w: Vec<f32>
+    pub mlp_fc_b: Vec<f32>
+    pub mlp_proj_w: Vec<f32>
+    pub mlp_proj_b: Vec<f32>
+}
+
+pub struct Model {
+    pub config: Gpt2Config
+    pub wte: Vec<f32>
+    pub wpe: Vec<f32>
+    pub ln_f_w: Vec<f32>
+    pub ln_f_b: Vec<f32>
+    pub layers: Vec<LayerWeights>
+}
+
+pub struct Session {
+    pub pos: u64
+    pub keys: Vec<f32>
+    pub values: Vec<f32>
+    pub hidden: Vec<f32>
+    pub norm: Vec<f32>
+    pub qkv: Vec<f32>
+    pub attn_out: Vec<f32>
+    pub proj: Vec<f32>
+    pub mlp_h: Vec<f32>
+    pub mlp_out: Vec<f32>
+    pub scores: Vec<f32>
+    pub final_norm: Vec<f32>
+}
+
+priv fn load_layer(weights: SafeTensors, layer: u64) -> LayerWeights fails { std.Malformed } {
+    let prefix = "h.${layer}"
+    LayerWeights {
+        ln1_w: load_f32(weights, "${prefix}.ln_1.weight")?,
+        ln1_b: load_f32(weights, "${prefix}.ln_1.bias")?,
+        attn_qkv_w: load_f32(weights, "${prefix}.attn.c_attn.weight")?,
+        attn_qkv_b: load_f32(weights, "${prefix}.attn.c_attn.bias")?,
+        attn_proj_w: load_f32(weights, "${prefix}.attn.c_proj.weight")?,
+        attn_proj_b: load_f32(weights, "${prefix}.attn.c_proj.bias")?,
+        ln2_w: load_f32(weights, "${prefix}.ln_2.weight")?,
+        ln2_b: load_f32(weights, "${prefix}.ln_2.bias")?,
+        mlp_fc_w: load_f32(weights, "${prefix}.mlp.c_fc.weight")?,
+        mlp_fc_b: load_f32(weights, "${prefix}.mlp.c_fc.bias")?,
+        mlp_proj_w: load_f32(weights, "${prefix}.mlp.c_proj.weight")?,
+        mlp_proj_b: load_f32(weights, "${prefix}.mlp.c_proj.bias")?,
+    }
+}
+
+pub fn load_model(dir: str) -> Model needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let config = load_config(std.path.join(dir, "config.json"))?
+    let weights = open_safetensors(std.path.join(dir, "model.safetensors"))?
+    let layers: Vec<LayerWeights> = Vec.with_capacity<LayerWeights>(config.n_layer)
+    for layer in 0..config.n_layer {
+        layers.push(load_layer(weights, layer)?)
+    }
+    Model {
+        config,
+        wte: load_f32(weights, "wte.weight")?,
+        wpe: load_f32(weights, "wpe.weight")?,
+        ln_f_w: load_f32(weights, "ln_f.weight")?,
+        ln_f_b: load_f32(weights, "ln_f.bias")?,
+        layers,
+    }
+}
+
+pub fn new_session(config: Gpt2Config) -> Session {
+    let embedding_size = config.n_embd
+    let cache_elements = config.n_layer * config.n_positions * embedding_size
+    Session {
+        pos: 0,
+        keys: Vec.filled<f32>(cache_elements, 0.0),
+        values: Vec.filled<f32>(cache_elements, 0.0),
+        hidden: Vec.filled<f32>(embedding_size, 0.0),
+        norm: Vec.filled<f32>(embedding_size, 0.0),
+        qkv: Vec.filled<f32>(3 * embedding_size, 0.0),
+        attn_out: Vec.filled<f32>(embedding_size, 0.0),
+        proj: Vec.filled<f32>(embedding_size, 0.0),
+        mlp_h: Vec.filled<f32>(4 * embedding_size, 0.0),
+        mlp_out: Vec.filled<f32>(embedding_size, 0.0),
+        scores: Vec.filled<f32>(config.n_positions, 0.0),
+        final_norm: Vec.filled<f32>(embedding_size, 0.0),
+    }
+}
+
+priv fn run_attention(
+    layer: LayerWeights,
+    mut session: Session,
+    config: Gpt2Config,
+    layer_index: u64,
+    scale: f32,
+) {
+    let embedding_size = config.n_embd
+    let head_size = embedding_size / config.n_head
+    let position = session.pos
+    let token_count = position + 1
+    let layer_offset = layer_index * config.n_positions * embedding_size
+    let cache_offset = layer_offset + position * embedding_size
+
+    layernorm(session.hidden, layer.ln1_w, layer.ln1_b, config.layer_norm_epsilon, mut session.norm)
+    matvec(session.norm, layer.attn_qkv_w, layer.attn_qkv_b, embedding_size, 3 * embedding_size, mut session.qkv)
+    for index in 0..embedding_size {
+        session.keys[cache_offset + index] = session.qkv[embedding_size + index]
+        session.values[cache_offset + index] = session.qkv[2 * embedding_size + index]
+    }
+
+    for index in 0..embedding_size {
+        session.attn_out[index] = 0.0
+    }
+    for head_index in 0..config.n_head {
+        let head_offset = head_index * head_size
+        for token_index in 0..token_count {
+            let key_offset = layer_offset + token_index * embedding_size + head_offset
+            session.scores[token_index] =
+                dot_at(session.qkv, head_offset, session.keys, key_offset, head_size) * scale
+        }
+        softmax_n(mut session.scores, token_count)
+        for token_index in 0..token_count {
+            let attention_weight = session.scores[token_index]
+            let value_offset = layer_offset + token_index * embedding_size + head_offset
+            let weight_vector = std.simd.f32x8.splat(attention_weight)
+            let index: u64 = 0
+            while index + 8 <= head_size {
+                let output_vector = std.simd.f32x8.load_slice(session.attn_out, head_offset + index)
+                let value_vector = std.simd.f32x8.load_slice(session.values, value_offset + index)
+                let updated_vector = std.simd.f32x8.fma(weight_vector, value_vector, output_vector)
+                std.simd.f32x8.store_slice(updated_vector, mut session.attn_out, head_offset + index)
+                index += 8
+            }
+            while index < head_size {
+                let output_index = head_offset + index
+                session.attn_out[output_index] =
+                    session.attn_out[output_index] + attention_weight * session.values[value_offset + index]
+                index += 1
+            }
+        }
+    }
+
+    matvec(session.attn_out, layer.attn_proj_w, layer.attn_proj_b, embedding_size, embedding_size, mut session.proj)
+    add_inplace(mut session.hidden, session.proj)
+}
+
+priv fn run_mlp(layer: LayerWeights, mut session: Session, config: Gpt2Config) {
+    let embedding_size = config.n_embd
+    layernorm(session.hidden, layer.ln2_w, layer.ln2_b, config.layer_norm_epsilon, mut session.norm)
+    matvec(session.norm, layer.mlp_fc_w, layer.mlp_fc_b, embedding_size, 4 * embedding_size, mut session.mlp_h)
+    gelu_new(mut session.mlp_h)
+    matvec(session.mlp_h, layer.mlp_proj_w, layer.mlp_proj_b, 4 * embedding_size, embedding_size, mut session.mlp_out)
+    add_inplace(mut session.hidden, session.mlp_out)
+}
+
+pub fn forward(model: Model, mut session: Session, token: u64) fails { std.Malformed } {
+    let config = model.config
+    if token >= config.vocab_size {
+        fail std.Malformed { at: token }
+    }
+    if session.pos >= config.n_positions {
+        fail std.Malformed { at: session.pos }
+    }
+
+    let embedding_size = config.n_embd
+    let token_offset = token * embedding_size
+    let position_offset = session.pos * embedding_size
+    for index in 0..embedding_size {
+        session.hidden[index] = model.wte[token_offset + index] + model.wpe[position_offset + index]
+    }
+
+    let head_size = embedding_size / config.n_head
+    let scale = 1.0 / head_size.to_f32().sqrt()
+    for layer_index in 0..config.n_layer {
+        let layer = model.layers[layer_index]
+        run_attention(layer, mut session, config, layer_index, scale)
+        run_mlp(layer, mut session, config)
+    }
+
+    layernorm(session.hidden, model.ln_f_w, model.ln_f_b, config.layer_norm_epsilon, mut session.final_norm)
+    session.pos += 1
+}
+
+pub fn compute_logits(model: Model, session: Session, mut logits: [f32]) {
+    let config = model.config
+    let embedding_size = config.n_embd
+    for token_index in 0..config.vocab_size {
+        logits[token_index] =
+            dot_at(model.wte, token_index * embedding_size, session.final_norm, 0, embedding_size)
+    }
+}

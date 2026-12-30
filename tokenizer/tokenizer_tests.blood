@@ -1,0 +1,82 @@
+namespace artery
+
+test "byte to unicode table round trips" {
+    let all_ok: bool = true
+    for b in 0..256 {
+        let x: u8 = b.to_u8()
+        if cp_to_byte(byte_to_cp(x)) != x { all_ok = false }
+    }
+    assert all_ok
+    assert byte_to_cp('A') == 65
+    assert byte_to_cp(' ') == 288
+    assert cp_to_byte(288) == 32
+}
+
+test "pretokenizer splits like GPT-2 regex" {
+    let text = "Hello, world! it's 123  spaces"
+    let parts: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let j = segment_end(text, i)
+        parts.push(text[i..j].clone())
+        i = j
+    }
+    assert parts.len() == 9
+    assert parts[0] == "Hello"
+    assert parts[1] == ","
+    assert parts[2] == " world"
+    assert parts[3] == "!"
+    assert parts[4] == " it"
+    assert parts[5] == "'s"
+    assert parts[6] == " 123"
+    assert parts[7] == " "
+    assert parts[8] == " spaces"
+}
+
+test "tokenizes and decodes known GPT-2 strings" {
+    provide { std.sys.Host } {
+        let tok = load_tokenizer("models/gpt2")?
+        let ids = encode(tok, "Hello world")?
+        assert ids.len() == 2
+        assert ids[0] == 15496 && ids[1] == 995
+        let back = decode(tok, ids)?
+        assert back.len() == 11
+        assert std.text.from_utf8(back)? == "Hello world"
+
+        let ids2 = encode(tok, "Hello, world!")?
+        assert ids2.len() == 4
+        assert ids2[0] == 15496 && ids2[1] == 11 && ids2[2] == 995 && ids2[3] == 0
+
+        let ids3 = encode(tok, "The quick brown fox jumps over the lazy dog")?
+        assert ids3.len() == 9
+        assert ids3[0] == 464 && ids3[1] == 2068 && ids3[8] == 3290
+    }
+}
+
+test "tokenizes and round-trips unicode text" {
+    provide { std.sys.Host } {
+        let tok = load_tokenizer("models/gpt2")?
+
+        let cafe = encode(tok, "café")?
+        assert cafe.len() == 3
+        assert cafe[0] == 66 && cafe[1] == 1878 && cafe[2] == 2634
+
+        let hyphen = encode(tok, "naïve - test")?
+        assert hyphen.len() == 4
+        assert hyphen[0] == 2616 && hyphen[1] == 38776 && hyphen[2] == 532 && hyphen[3] == 1332
+
+        let ru = encode(tok, "Привет мир")?
+        assert ru.len() == 11
+        assert ru[0] == 140 && ru[10] == 21169
+
+        let jp = encode(tok, "日本語")?
+        assert jp.len() == 6
+        assert jp[0] == 33768 && jp[5] == 252
+
+        for text in ["café", "naïve - test", "Привет мир", "日本語"] {
+            let ids = encode(tok, text)?
+            let bytes = decode(tok, ids)?
+            assert std.text.from_utf8(bytes)? == text
+        }
+    }
+}

@@ -1,0 +1,210 @@
+namespace artery
+
+priv const DEFAULT_MODEL_DIR: str = "models/gpt2"
+priv const DEFAULT_CUBIN: str = "cuda/kernels.cubin"
+
+struct CliOptions {
+    model_dir: str
+    prompt: str
+    max_tokens: u64
+    temperature: f32
+    top_k: u64
+    top_p: f32
+    seed: u64
+    ignore_eos: bool
+    device: str
+    cubin_path: str
+}
+
+priv fn usage() -> str {
+    "artery - GPT-2 inference engine in Blood\n\nusage: artery --prompt TEXT [options]\n\noptions:\n  --model DIR        model directory (default: models/gpt2)\n  --prompt TEXT      prompt text; empty starts from BOS/EOS token\n  --max-tokens N     maximum new tokens (default: 32)\n  --temperature T    sampling temperature; 0 = greedy (default: 0)\n  --top-k K          keep only the K best tokens (0 = all)\n  --top-p P          nucleus sampling probability (default: 1.0)\n  --seed S           RNG seed (default: 42)\n  --ignore-eos       do not stop at the EOS token\n  --device DEVICE    auto, gpu, or cpu (default: auto)\n  --cubin PATH       CUDA kernel module (default: cuda/kernels.cubin)\n  --help             show this help\n"
+}
+
+priv fn default_options() -> CliOptions {
+    CliOptions {
+        model_dir: DEFAULT_MODEL_DIR,
+        prompt: "",
+        max_tokens: 32,
+        temperature: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+        seed: 42,
+        ignore_eos: false,
+        device: "auto",
+        cubin_path: DEFAULT_CUBIN,
+    }
+}
+
+priv fn parse_u64(text: str) -> Option<u64> {
+    try { std.num.parse_u64(text)? }
+}
+
+priv fn parse_temperature(text: str) -> Option<f32> {
+    let parsed: Option<f64> = try { std.num.parse_f64(text)? }
+    let .Some(value) = parsed else { return Option.None }
+    if value < 0.0 { return Option.None }
+    Option.Some(value.to_f32())
+}
+
+priv fn parse_top_p(text: str) -> Option<f32> {
+    let parsed: Option<f64> = try { std.num.parse_f64(text)? }
+    let .Some(value) = parsed else { return Option.None }
+    if value <= 0.0 || value > 1.0 { return Option.None }
+    Option.Some(value.to_f32())
+}
+
+priv fn next_arg(args: [str], index: u64) -> Option<str> {
+    if index + 1 < args.len() {
+        Option.Some(args[index + 1].clone())
+    } else {
+        Option.None
+    }
+}
+
+priv fn parse_args(args: [str]) -> Option<CliOptions> {
+    let opts = default_options()
+    let has_prompt = false
+    let index: u64 = 0
+
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--ignore-eos" {
+            opts.ignore_eos = true
+            index += 1
+            continue
+        }
+
+        let value = next_arg(args, index)?
+        if arg == "--model" {
+            opts.model_dir = value
+        } else if arg == "--prompt" {
+            opts.prompt = value
+            has_prompt = true
+        } else if arg == "--max-tokens" {
+            opts.max_tokens = parse_u64(value)?
+        } else if arg == "--top-k" {
+            opts.top_k = parse_u64(value)?
+        } else if arg == "--seed" {
+            opts.seed = parse_u64(value)?
+        } else if arg == "--temperature" {
+            opts.temperature = parse_temperature(value)?
+        } else if arg == "--top-p" {
+            opts.top_p = parse_top_p(value)?
+        } else if arg == "--device" {
+            if value != "auto" && value != "gpu" && value != "cpu" {
+                return Option.None
+            }
+            opts.device = value
+        } else if arg == "--cubin" {
+            opts.cubin_path = value
+        } else {
+            return Option.None
+        }
+        index += 2
+    }
+
+    if !has_prompt { return Option.None }
+    Option.Some(opts)
+}
+
+priv fn generate_config(opts: CliOptions, eos_token_id: u64) -> GenerateConfig {
+    GenerateConfig {
+        max_new_tokens: opts.max_tokens,
+        sample: SampleConfig {
+            temperature: opts.temperature,
+            top_k: opts.top_k,
+            top_p: opts.top_p,
+        },
+        seed: opts.seed,
+        eos_token_id,
+        ignore_eos: opts.ignore_eos,
+    }
+}
+
+priv fn generate_on_device(
+    opts: CliOptions,
+    prompt_ids: [u64],
+    generation_config: GenerateConfig,
+) -> Vec<u64> needs { std.sys.Host, Cuda } fails { std.sys.IoError, std.Malformed, std.json.Bad, CudaFailure } {
+    if opts.device == "cpu" {
+        return generate(load_model(opts.model_dir)?, prompt_ids, generation_config)?
+    }
+    if opts.device == "gpu" {
+        return generate_gpu(load_gpu_model(opts.model_dir, opts.cubin_path)?, prompt_ids, generation_config)?
+    }
+
+    let use_gpu: bool = try {
+        initialize_cuda(opts.cubin_path)?
+        true
+    } catch {
+        CudaFailure { message } => {
+            std.sys.Stdio.eprintln("warning: CUDA unavailable, using CPU: $message")
+            false
+        },
+    }
+    if use_gpu {
+        generate_gpu(load_gpu_model(opts.model_dir, opts.cubin_path)?, prompt_ids, generation_config)?
+    } else {
+        generate(load_model(opts.model_dir)?, prompt_ids, generation_config)?
+    }
+}
+
+priv fn run(
+    opts: CliOptions,
+) needs { std.sys.Host, Cuda } fails { std.sys.IoError, std.Malformed, std.json.Bad, CudaFailure } {
+    let tokenizer = load_tokenizer(opts.model_dir)?
+    let prompt_ids = encode(tokenizer, opts.prompt)?
+    let config = load_config(std.path.join(opts.model_dir, "config.json"))?
+    let generation_config = generate_config(opts, config.eos_token_id)
+    let output_ids = generate_on_device(opts, prompt_ids, generation_config)?
+    let output = decode(tokenizer, output_ids)?
+    std.sys.Stdio.write_out(opts.prompt)?
+    std.sys.Stdio.write_out(output)?
+    std.sys.Stdio.write_out("\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    for arg in args {
+        if arg == "--help" || arg == "-h" {
+            std.sys.Stdio.eprintln(usage())
+            return 0
+        }
+    }
+
+    let opts: CliOptions = match parse_args(args) {
+        .Some(value) => value,
+        .None => {
+            std.sys.Stdio.eprintln(usage())
+            return 1
+        },
+    }
+
+    provide { Cuda } {
+        try {
+            run(opts)?
+            0
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if path.len() > 0 {
+                    std.sys.Stdio.eprintln("error: I/O failure at $path: $kind")
+                } else {
+                    std.sys.Stdio.eprintln("error: I/O failure: $kind")
+                }
+                1
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("error: malformed model or tokenizer data (or prompt too long)")
+                1
+            },
+            std.json.Bad { at, .. } => {
+                std.sys.Stdio.eprintln("error: invalid JSON at byte $at")
+                1
+            },
+            CudaFailure { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                1
+            },
+        }
+    }
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "artery"
+    version: "0.1.0"
+    entry: "artery.main"
+    ffi: Ffi {
+        symbols: ["artery_cuda_*"]
+        common: Link { c_sources: ["cuda/bridge.c"] }
+    }
+}

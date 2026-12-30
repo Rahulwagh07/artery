@@ -1,0 +1,97 @@
+namespace artery
+
+@derive(Copy)
+pub struct SampleConfig {
+    pub temperature: f32
+    pub top_k: u64
+    pub top_p: f32
+}
+
+priv fn sample_temperature(logits: [f32], temperature: f32, mut rng: std.rand.Rng) -> u64 {
+    let logit_count = logits.len()
+    let maximum_logit = logits[0]
+    for index in 1..logit_count {
+        if logits[index] > maximum_logit { maximum_logit = logits[index] }
+    }
+    let weight_sum: f32 = 0.0
+    for index in 0..logit_count {
+        weight_sum = weight_sum + ((logits[index] - maximum_logit) / temperature).exp()
+    }
+    let threshold = rng.unit_f32() * weight_sum
+    let cumulative_weight: f32 = 0.0
+    for index in 0..logit_count {
+        cumulative_weight = cumulative_weight + ((logits[index] - maximum_logit) / temperature).exp()
+        if threshold < cumulative_weight { return index }
+    }
+    logit_count - 1
+}
+
+priv fn sorted_by_logit(logits: [f32]) -> Vec<u64> {
+    let indices: Vec<u64> = Vec.with_capacity<u64>(logits.len())
+    for index in 0..logits.len() {
+        indices.push(index)
+    }
+    indices.sort_by(|left: u64, right: u64| -> std.Ordering {
+        if logits[left] > logits[right] {
+            std.Ordering.Less
+        } else if logits[left] < logits[right] {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+    indices
+}
+
+/// Pick the next token from raw logits. Mutates `rng` only when sampling.
+pub fn sample_next(logits: [f32], config: SampleConfig, mut rng: std.rand.Rng) -> u64 {
+    let logit_count = logits.len()
+    if logit_count == 0 { return 0 }
+    if config.temperature <= 0.0 || config.top_k == 1 {
+        return argmax(logits)
+    }
+
+    let use_top_k = config.top_k > 0 && config.top_k < logit_count
+    let use_top_p = config.top_p > 0.0 && config.top_p < 1.0
+    if !use_top_k && !use_top_p {
+        return sample_temperature(logits, config.temperature, mut rng)
+    }
+
+    let sorted_indices = sorted_by_logit(logits)
+    let candidate_count = if use_top_k { config.top_k } else { logit_count }
+    let weights: Vec<f32> = Vec.filled<f32>(candidate_count, 0.0)
+    let maximum_logit = logits[sorted_indices[0]]
+    let total_weight: f32 = 0.0
+    for index in 0..candidate_count {
+        let weight = ((logits[sorted_indices[index]] - maximum_logit) / config.temperature).exp()
+        weights[index] = weight
+        total_weight = total_weight + weight
+    }
+
+    let kept_count = candidate_count
+    if use_top_p {
+        let target_weight = config.top_p * total_weight
+        let cumulative_weight: f32 = 0.0
+        let index: u64 = 0
+        while index < candidate_count {
+            cumulative_weight = cumulative_weight + weights[index]
+            index += 1
+            if cumulative_weight >= target_weight { break }
+        }
+        kept_count = index
+    }
+    if kept_count == 0 { kept_count = 1 }
+    if kept_count == 1 { return sorted_indices[0] }
+
+    let kept_weight_sum: f32 = 0.0
+    for index in 0..kept_count {
+        kept_weight_sum = kept_weight_sum + weights[index]
+    }
+    let threshold = rng.unit_f32() * kept_weight_sum
+    let cumulative_weight: f32 = 0.0
+    for index in 0..kept_count {
+        cumulative_weight = cumulative_weight + weights[index]
+        if threshold < cumulative_weight { return sorted_indices[index] }
+    }
+    sorted_indices[kept_count - 1]
+}

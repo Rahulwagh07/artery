@@ -1,0 +1,194 @@
+namespace artery
+
+pub struct CudaFailure {
+    pub message: str
+}
+
+extern service Cuda {
+    fn artery_cuda_initialize(@ptr path: [u8], length: u64) -> i32 = "artery_cuda_initialize"
+    fn artery_cuda_last_error_text() -> std.ffi.CStr = "artery_cuda_last_error_text"
+    fn artery_cuda_allocate(bytes: u64, mut pointer: u64) -> i32 = "artery_cuda_allocate"
+    fn artery_cuda_upload(pointer: u64, @ptr data: [u8], bytes: u64) -> i32 = "artery_cuda_upload"
+    fn artery_cuda_download(@ptr mut data: [f32], pointer: u64, bytes: u64) -> i32 = "artery_cuda_download"
+    fn artery_cuda_embed(
+        token_embeddings: u64,
+        position_embeddings: u64,
+        hidden: u64,
+        token_id: i32,
+        position: i32,
+        embedding_size: i32,
+    ) -> i32 = "artery_cuda_embed"
+    fn artery_cuda_layernorm(
+        source: u64,
+        gamma: u64,
+        beta: u64,
+        destination: u64,
+        size: i32,
+        epsilon: f32,
+    ) -> i32 = "artery_cuda_layernorm"
+    fn artery_cuda_gemv(
+        x: u64,
+        weight: u64,
+        bias: u64,
+        y: u64,
+        input_size: i32,
+        output_size: i32,
+        residual: i32,
+        gelu: i32,
+    ) -> i32 = "artery_cuda_gemv"
+    fn artery_cuda_lm_head(
+        hidden: u64,
+        token_embeddings: u64,
+        logits: u64,
+        embedding_size: i32,
+        vocabulary_size: i32,
+    ) -> i32 = "artery_cuda_lm_head"
+    fn artery_cuda_attention(
+        query_key_value: u64,
+        keys: u64,
+        values: u64,
+        output: u64,
+        layer_index: i32,
+        position: i32,
+        embedding_size: i32,
+        max_positions: i32,
+        head_count: i32,
+        head_size: i32,
+        scale: f32,
+    ) -> i32 = "artery_cuda_attention"
+}
+
+priv fn last_error() -> str needs { Cuda } {
+    try {
+        Cuda.artery_cuda_last_error_text().to_str()?
+    } catch {
+        std.Malformed { .. } => "unknown CUDA error",
+    }
+}
+
+priv fn check_status(status: i32) needs { Cuda } fails { CudaFailure } {
+    if status != 0 {
+        fail CudaFailure { message: last_error() }
+    }
+}
+
+pub fn initialize_cuda(cubin_path: str) needs { Cuda } fails { CudaFailure } {
+    let path: [u8] = cubin_path
+    check_status(Cuda.artery_cuda_initialize(path, path.len()))?
+}
+
+pub fn allocate_cuda_buffer(byte_count: u64) -> u64 needs { Cuda } fails { CudaFailure } {
+    let pointer: u64 = 0
+    check_status(Cuda.artery_cuda_allocate(byte_count, mut pointer))?
+    pointer
+}
+
+pub fn upload_cuda_bytes(pointer: u64, data: [u8]) needs { Cuda } fails { CudaFailure } {
+    check_status(Cuda.artery_cuda_upload(pointer, data, data.len()))?
+}
+
+pub fn download_cuda_floats(pointer: u64, mut data: [f32]) needs { Cuda } fails { CudaFailure } {
+    check_status(Cuda.artery_cuda_download(mut data, pointer, data.len() * 4))?
+}
+
+priv fn launch_embed(
+    token_embeddings: u64,
+    position_embeddings: u64,
+    hidden: u64,
+    token: u64,
+    position: u64,
+    embedding_size: u64,
+) needs { Cuda } fails { CudaFailure } {
+    check_status(Cuda.artery_cuda_embed(
+        token_embeddings,
+        position_embeddings,
+        hidden,
+        token.to_i32(),
+        position.to_i32(),
+        embedding_size.to_i32(),
+    ))?
+}
+
+priv fn launch_layernorm(
+    source: u64,
+    gamma: u64,
+    beta: u64,
+    destination: u64,
+    size: u64,
+    epsilon: f32,
+) needs { Cuda } fails { CudaFailure } {
+    check_status(Cuda.artery_cuda_layernorm(
+        source,
+        gamma,
+        beta,
+        destination,
+        size.to_i32(),
+        epsilon,
+    ))?
+}
+
+priv fn launch_gemv(
+    x: u64,
+    weight: u64,
+    bias: u64,
+    y: u64,
+    input_size: u64,
+    output_size: u64,
+    add_residual: bool,
+    apply_gelu: bool,
+) needs { Cuda } fails { CudaFailure } {
+    check_status(Cuda.artery_cuda_gemv(
+        x,
+        weight,
+        bias,
+        y,
+        input_size.to_i32(),
+        output_size.to_i32(),
+        if add_residual { 1 } else { 0 },
+        if apply_gelu { 1 } else { 0 },
+    ))?
+}
+
+priv fn launch_lm_head(
+    hidden: u64,
+    token_embeddings: u64,
+    logits: u64,
+    embedding_size: u64,
+    vocabulary_size: u64,
+) needs { Cuda } fails { CudaFailure } {
+    check_status(Cuda.artery_cuda_lm_head(
+        hidden,
+        token_embeddings,
+        logits,
+        embedding_size.to_i32(),
+        vocabulary_size.to_i32(),
+    ))?
+}
+
+priv fn launch_attention(
+    query_key_value: u64,
+    keys: u64,
+    values: u64,
+    output: u64,
+    layer_index: u64,
+    position: u64,
+    embedding_size: u64,
+    max_positions: u64,
+    head_count: u64,
+    head_size: u64,
+    scale: f32,
+) needs { Cuda } fails { CudaFailure } {
+    check_status(Cuda.artery_cuda_attention(
+        query_key_value,
+        keys,
+        values,
+        output,
+        layer_index.to_i32(),
+        position.to_i32(),
+        embedding_size.to_i32(),
+        max_positions.to_i32(),
+        head_count.to_i32(),
+        head_size.to_i32(),
+        scale,
+    ))?
+}

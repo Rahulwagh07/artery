@@ -1,0 +1,14 @@
+namespace artery
+
+test "loads GPT-2 config from disk" {
+    provide { std.sys.Host } {
+        let cfg = load_config("models/gpt2/config.json")?
+        assert cfg.vocab_size == 50257
+        assert cfg.n_positions == 1024
+        assert cfg.n_embd == 768
+        assert cfg.n_head == 12
+        assert cfg.n_layer == 12
+        assert cfg.eos_token_id == 50256
+        assert (cfg.layer_norm_epsilon - 0.00001).abs() < 0.000000001
+    }
+}

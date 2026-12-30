@@ -1,0 +1,9 @@
+# Build outputs
+/artery
+/cuda/*.cubin
+
+# Downloaded model weights and tokenizer files
+/models/
+
+# Windows metadata
+Thumbs.db

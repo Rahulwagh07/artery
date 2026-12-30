@@ -1,0 +1,46 @@
+namespace artery
+
+priv fn prefill_gpu(
+    model: GpuModel,
+    mut session: GpuSession,
+    prompt_ids: [u64],
+) needs { Cuda } fails { std.Malformed, CudaFailure } {
+    if prompt_ids.len() == 0 {
+        forward_gpu(model, mut session, model.config.bos_token_id)?
+    } else {
+        for token in prompt_ids {
+            forward_gpu(model, mut session, token)?
+        }
+    }
+}
+
+pub fn generate_gpu(
+    model: GpuModel,
+    prompt_ids: [u64],
+    generation_config: GenerateConfig,
+) -> Vec<u64> needs { Cuda } fails { std.Malformed, CudaFailure } {
+    let config = model.config
+    if prompt_ids.len() > config.n_positions {
+        fail std.Malformed { at: prompt_ids.len() }
+    }
+
+    let session = new_gpu_session(config)?
+    prefill_gpu(model, mut session, prompt_ids)?
+    let logits: Vec<f32> = Vec.filled<f32>(config.vocab_size, 0.0)
+    let generated: Vec<u64> = Vec.with_capacity<u64>(generation_config.max_new_tokens)
+    let rng = std.rand.seeded(generation_config.seed)
+
+    while generated.len() < generation_config.max_new_tokens {
+        compute_gpu_logits(model, session, mut logits)?
+        let next_token = sample_next(logits, generation_config.sample, mut rng)
+        if !generation_config.ignore_eos && next_token == generation_config.eos_token_id {
+            break
+        }
+        generated.push(next_token)
+        if generated.len() >= generation_config.max_new_tokens || session.pos >= config.n_positions {
+            break
+        }
+        forward_gpu(model, mut session, next_token)?
+    }
+    generated
+}

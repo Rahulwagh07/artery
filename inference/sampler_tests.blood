@@ -1,0 +1,39 @@
+namespace artery
+
+test "greedy sampling returns argmax" {
+    let logits: Vec<f32> = [0.1, 4.0, 2.0, -1.0]
+    let rng = std.rand.seeded(1)
+    let cfg = SampleConfig { temperature: 0.0, top_k: 0, top_p: 1.0 }
+    let id = sample_next(logits, cfg, mut rng)
+    assert id == 1
+}
+
+test "top-k restricts sampling to the k best tokens" {
+    let logits: Vec<f32> = [0.1, 5.0, 4.9, -3.0]
+    let r = std.rand.seeded(7)
+    let cfg = SampleConfig { temperature: 1.0, top_k: 2, top_p: 1.0 }
+    for _i in 0..200 {
+        let id = sample_next(logits, cfg, mut r)
+        assert id == 1 || id == 2
+    }
+}
+
+test "top-p with sharp distribution keeps the leader" {
+    let logits: Vec<f32> = [0.1, 5.0, 4.5, -3.0]
+    let r = std.rand.seeded(9)
+    let cfg = SampleConfig { temperature: 1.0, top_k: 0, top_p: 0.6 }
+    for _i in 0..100 {
+        let id = sample_next(logits, cfg, mut r)
+        assert id == 1
+    }
+}
+
+test "temperature sampling with same seed is deterministic" {
+    let logits: Vec<f32> = [0.2, 0.3, 0.1, 0.0]
+    let cfg = SampleConfig { temperature: 1.0, top_k: 0, top_p: 1.0 }
+    let r1 = std.rand.seeded(42)
+    let r2 = std.rand.seeded(42)
+    let a = sample_next(logits, cfg, mut r1)
+    let b = sample_next(logits, cfg, mut r2)
+    assert a == b
+}

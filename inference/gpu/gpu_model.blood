@@ -1,0 +1,228 @@
+namespace artery
+
+pub struct GpuLayerWeights {
+    pub ln1_w: u64
+    pub ln1_b: u64
+    pub attn_qkv_w: u64
+    pub attn_qkv_b: u64
+    pub attn_proj_w: u64
+    pub attn_proj_b: u64
+    pub ln2_w: u64
+    pub ln2_b: u64
+    pub mlp_fc_w: u64
+    pub mlp_fc_b: u64
+    pub mlp_proj_w: u64
+    pub mlp_proj_b: u64
+}
+
+pub struct GpuModel {
+    pub config: Gpt2Config
+    pub wte: u64
+    pub wpe: u64
+    pub ln_f_w: u64
+    pub ln_f_b: u64
+    pub layers: Vec<GpuLayerWeights>
+}
+
+pub struct GpuSession {
+    pub pos: u64
+    pub keys: u64
+    pub values: u64
+    pub hidden: u64
+    pub norm: u64
+    pub qkv: u64
+    pub attn_out: u64
+    pub mlp_h: u64
+    pub final_norm: u64
+    pub logits: u64
+}
+
+priv fn allocate_floats(element_count: u64) -> u64 needs { Cuda } fails { CudaFailure } {
+    allocate_cuda_buffer(element_count * 4)?
+}
+
+priv fn upload_tensor(weights: SafeTensors, name: str) -> u64 needs { Cuda } fails { std.Malformed, CudaFailure } {
+    let info = tensor_info(weights, name)?
+    let pointer = allocate_cuda_buffer(info.nbytes)?
+    upload_cuda_bytes(pointer, tensor_bytes(weights, name)?)?
+    pointer
+}
+
+priv fn load_gpu_layer(weights: SafeTensors, layer: u64) -> GpuLayerWeights needs { Cuda } fails { std.Malformed, CudaFailure } {
+    let prefix = "h.${layer}"
+    GpuLayerWeights {
+        ln1_w: upload_tensor(weights, "${prefix}.ln_1.weight")?,
+        ln1_b: upload_tensor(weights, "${prefix}.ln_1.bias")?,
+        attn_qkv_w: upload_tensor(weights, "${prefix}.attn.c_attn.weight")?,
+        attn_qkv_b: upload_tensor(weights, "${prefix}.attn.c_attn.bias")?,
+        attn_proj_w: upload_tensor(weights, "${prefix}.attn.c_proj.weight")?,
+        attn_proj_b: upload_tensor(weights, "${prefix}.attn.c_proj.bias")?,
+        ln2_w: upload_tensor(weights, "${prefix}.ln_2.weight")?,
+        ln2_b: upload_tensor(weights, "${prefix}.ln_2.bias")?,
+        mlp_fc_w: upload_tensor(weights, "${prefix}.mlp.c_fc.weight")?,
+        mlp_fc_b: upload_tensor(weights, "${prefix}.mlp.c_fc.bias")?,
+        mlp_proj_w: upload_tensor(weights, "${prefix}.mlp.c_proj.weight")?,
+        mlp_proj_b: upload_tensor(weights, "${prefix}.mlp.c_proj.bias")?,
+    }
+}
+
+pub fn load_gpu_model(dir: str, cubin: str) -> GpuModel needs { std.sys.Fs, Cuda } fails { std.sys.IoError, std.Malformed, std.json.Bad, CudaFailure } {
+    initialize_cuda(cubin)?
+    let config = load_config(std.path.join(dir, "config.json"))?
+    let weights = open_safetensors(std.path.join(dir, "model.safetensors"))?
+    let layers: Vec<GpuLayerWeights> = Vec.with_capacity<GpuLayerWeights>(config.n_layer)
+    for layer in 0..config.n_layer {
+        layers.push(load_gpu_layer(weights, layer)?)
+    }
+    GpuModel {
+        config,
+        wte: upload_tensor(weights, "wte.weight")?,
+        wpe: upload_tensor(weights, "wpe.weight")?,
+        ln_f_w: upload_tensor(weights, "ln_f.weight")?,
+        ln_f_b: upload_tensor(weights, "ln_f.bias")?,
+        layers,
+    }
+}
+
+pub fn new_gpu_session(config: Gpt2Config) -> GpuSession needs { Cuda } fails { CudaFailure } {
+    let embedding_size = config.n_embd
+    let cache_elements = config.n_layer * config.n_positions * embedding_size
+    GpuSession {
+        pos: 0,
+        keys: allocate_floats(cache_elements)?,
+        values: allocate_floats(cache_elements)?,
+        hidden: allocate_floats(embedding_size)?,
+        norm: allocate_floats(embedding_size)?,
+        qkv: allocate_floats(3 * embedding_size)?,
+        attn_out: allocate_floats(embedding_size)?,
+        mlp_h: allocate_floats(4 * embedding_size)?,
+        final_norm: allocate_floats(embedding_size)?,
+        logits: allocate_floats(config.vocab_size)?,
+    }
+}
+
+priv fn run_gpu_attention(
+    layer: GpuLayerWeights,
+    session: GpuSession,
+    config: Gpt2Config,
+    layer_index: u64,
+    scale: f32,
+) needs { Cuda } fails { CudaFailure } {
+    let embedding_size = config.n_embd
+    launch_layernorm(
+        session.hidden,
+        layer.ln1_w,
+        layer.ln1_b,
+        session.norm,
+        embedding_size,
+        config.layer_norm_epsilon,
+    )?
+    launch_gemv(
+        session.norm,
+        layer.attn_qkv_w,
+        layer.attn_qkv_b,
+        session.qkv,
+        embedding_size,
+        3 * embedding_size,
+        false,
+        false,
+    )?
+    launch_attention(
+        session.qkv,
+        session.keys,
+        session.values,
+        session.attn_out,
+        layer_index,
+        session.pos,
+        embedding_size,
+        config.n_positions,
+        config.n_head,
+        embedding_size / config.n_head,
+        scale,
+    )?
+    launch_gemv(
+        session.attn_out,
+        layer.attn_proj_w,
+        layer.attn_proj_b,
+        session.hidden,
+        embedding_size,
+        embedding_size,
+        true,
+        false,
+    )?
+}
+
+priv fn run_gpu_mlp(layer: GpuLayerWeights, session: GpuSession, config: Gpt2Config) needs { Cuda } fails { CudaFailure } {
+    let embedding_size = config.n_embd
+    launch_layernorm(
+        session.hidden,
+        layer.ln2_w,
+        layer.ln2_b,
+        session.norm,
+        embedding_size,
+        config.layer_norm_epsilon,
+    )?
+    launch_gemv(
+        session.norm,
+        layer.mlp_fc_w,
+        layer.mlp_fc_b,
+        session.mlp_h,
+        embedding_size,
+        4 * embedding_size,
+        false,
+        true,
+    )?
+    launch_gemv(
+        session.mlp_h,
+        layer.mlp_proj_w,
+        layer.mlp_proj_b,
+        session.hidden,
+        4 * embedding_size,
+        embedding_size,
+        true,
+        false,
+    )?
+}
+
+pub fn forward_gpu(
+    model: GpuModel,
+    mut session: GpuSession,
+    token: u64,
+) needs { Cuda } fails { std.Malformed, CudaFailure } {
+    let config = model.config
+    if token >= config.vocab_size {
+        fail std.Malformed { at: token }
+    }
+    if session.pos >= config.n_positions {
+        fail std.Malformed { at: session.pos }
+    }
+
+    let embedding_size = config.n_embd
+    let head_size = embedding_size / config.n_head
+    let scale = 1.0 / head_size.to_f32().sqrt()
+    launch_embed(model.wte, model.wpe, session.hidden, token, session.pos, embedding_size)?
+    for layer_index in 0..config.n_layer {
+        let layer = model.layers[layer_index]
+        run_gpu_attention(layer, session, config, layer_index, scale)?
+        run_gpu_mlp(layer, session, config)?
+    }
+    launch_layernorm(
+        session.hidden,
+        model.ln_f_w,
+        model.ln_f_b,
+        session.final_norm,
+        embedding_size,
+        config.layer_norm_epsilon,
+    )?
+    session.pos += 1
+}
+
+pub fn compute_gpu_logits(
+    model: GpuModel,
+    session: GpuSession,
+    mut logits: [f32],
+) needs { Cuda } fails { CudaFailure } {
+    let config = model.config
+    launch_lm_head(session.final_norm, model.wte, session.logits, config.n_embd, config.vocab_size)?
+    download_cuda_floats(session.logits, mut logits)?
+}

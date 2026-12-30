@@ -1,0 +1,28 @@
+namespace artery
+
+@tag("slow")
+test "greedy generation matches reference GPT-2 continuation" {
+    provide { std.sys.Host } {
+        let tok = load_tokenizer("models/gpt2")?
+        let prompt_ids = encode(tok, "The capital of France is")?
+        assert prompt_ids.len() == 5
+        assert prompt_ids[0] == 464 && prompt_ids[4] == 318
+
+        let model = load_model("models/gpt2")?
+        let generation_config = GenerateConfig {
+            max_new_tokens: 4,
+            sample: SampleConfig { temperature: 0.0, top_k: 0, top_p: 1.0 },
+            seed: 42,
+            eos_token_id: model.config.eos_token_id,
+            ignore_eos: false,
+        }
+        let generated = generate(model, prompt_ids, generation_config)?
+        assert generated.len() == 4
+        assert generated[0] == 262
+        assert generated[1] == 3139
+        assert generated[2] == 286
+        assert generated[3] == 262
+        let bytes = decode(tok, generated)?
+        assert std.text.from_utf8(bytes)? == " the capital of the"
+    }
+}

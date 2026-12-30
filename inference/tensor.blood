@@ -1,0 +1,125 @@
+// Matrices use Hugging Face Conv1D layout [in, out].
+namespace artery
+
+pub fn dot_at(
+    left: [f32],
+    left_offset: u64,
+    right: [f32],
+    right_offset: u64,
+    count: u64,
+) -> f32 {
+    let accumulated = std.simd.f32x8.splat(0.0)
+    let index: u64 = 0
+    while index + 8 <= count {
+        let left_vector = std.simd.f32x8.load_slice(left, left_offset + index)
+        let right_vector = std.simd.f32x8.load_slice(right, right_offset + index)
+        accumulated = std.simd.f32x8.fma(left_vector, right_vector, accumulated)
+        index += 8
+    }
+    let sum = std.simd.f32x8.reduce_add(accumulated)
+    while index < count {
+        sum = sum + left[left_offset + index] * right[right_offset + index]
+        index += 1
+    }
+    sum
+}
+
+pub fn matvec(
+    x: [f32],
+    matrix: [f32],
+    bias: [f32],
+    in_dim: u64,
+    out_dim: u64,
+    mut y: [f32],
+) {
+    for output_index in 0..out_dim {
+        y[output_index] = bias[output_index]
+    }
+    for input_index in 0..in_dim {
+        let input_value = x[input_index]
+        let input_vector = std.simd.f32x8.splat(input_value)
+        let row_offset = input_index * out_dim
+        let output_index: u64 = 0
+        while output_index + 8 <= out_dim {
+            let output_vector = std.simd.f32x8.load_slice(y, output_index)
+            let weight_vector = std.simd.f32x8.load_slice(matrix, row_offset + output_index)
+            let updated = std.simd.f32x8.fma(input_vector, weight_vector, output_vector)
+            std.simd.f32x8.store_slice(updated, mut y, output_index)
+            output_index += 8
+        }
+        while output_index < out_dim {
+            y[output_index] = y[output_index] + input_value * matrix[row_offset + output_index]
+            output_index += 1
+        }
+    }
+}
+
+pub fn layernorm(
+    src: [f32],
+    gamma: [f32],
+    beta: [f32],
+    epsilon: f32,
+    mut dst: [f32],
+) {
+    let count = src.len()
+    let total: f32 = 0.0
+    for index in 0..count {
+        total = total + src[index]
+    }
+    let mean = total / count.to_f32()
+    let variance_total: f32 = 0.0
+    for index in 0..count {
+        let difference = src[index] - mean
+        variance_total = variance_total + difference * difference
+    }
+    let inverse_std = 1.0 / (variance_total / count.to_f32() + epsilon).sqrt()
+    for index in 0..count {
+        dst[index] = (src[index] - mean) * inverse_std * gamma[index] + beta[index]
+    }
+}
+
+pub fn gelu_new(mut values: [f32]) {
+    let sqrt_two_over_pi: f32 = 0.7978845608028654
+    let cubic_coefficient: f32 = 0.044715
+    for index in 0..values.len() {
+        let x = values[index]
+        let inner = sqrt_two_over_pi * (x + cubic_coefficient * x * x * x)
+        values[index] = 0.5 * x * (1.0 + inner.tanh())
+    }
+}
+
+pub fn softmax_n(mut values: [f32], count: u64) {
+    if count == 0 { return }
+    let maximum = values[0]
+    for index in 1..count {
+        if values[index] > maximum { maximum = values[index] }
+    }
+    let total: f32 = 0.0
+    for index in 0..count {
+        let exponential = (values[index] - maximum).exp()
+        values[index] = exponential
+        total = total + exponential
+    }
+    let inverse_total = 1.0 / total
+    for index in 0..count {
+        values[index] = values[index] * inverse_total
+    }
+}
+
+pub fn add_inplace(mut destination: [f32], source: [f32]) {
+    for index in 0..destination.len() {
+        destination[index] = destination[index] + source[index]
+    }
+}
+
+pub fn argmax(values: [f32]) -> u64 {
+    let best_index: u64 = 0
+    let best_value = values[0]
+    for index in 1..values.len() {
+        if values[index] > best_value {
+            best_index = index
+            best_value = values[index]
+        }
+    }
+    best_index
+}

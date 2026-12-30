@@ -1,0 +1,46 @@
+namespace artery
+
+@derive(Copy)
+pub struct Gpt2Config {
+    pub vocab_size: u64
+    pub n_positions: u64
+    pub n_embd: u64
+    pub n_head: u64
+    pub n_layer: u64
+    pub layer_norm_epsilon: f32
+    pub eos_token_id: u64
+    pub bos_token_id: u64
+}
+
+pub fn load_config(path: str) -> Gpt2Config needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text(path)?
+    let cursor = std.json.Cursor.new(text)
+    let vocab_size = cursor.field("vocab_size")?.as_u64()?
+    let n_embd = cursor.field("n_embd")?.as_u64()?
+    let n_head = cursor.field("n_head")?.as_u64()?
+    let n_layer = cursor.field("n_layer")?.as_u64()?
+    let n_positions = cursor.u64_or("n_positions", cursor.u64_or("n_ctx", 0))?
+    if n_positions == 0 {
+        fail std.Malformed { at: 0 }
+    }
+    let epsilon = cursor.f64_or("layer_norm_epsilon", 0.00001)?
+    let activation = cursor.str_or("activation_function", "gelu_new")?
+    if activation != "gelu_new" && activation != "gelu" {
+        fail std.Malformed { at: 0 }
+    }
+    let eos_token_id = cursor.u64_or("eos_token_id", 50256)?
+    let bos_token_id = cursor.u64_or("bos_token_id", eos_token_id)?
+    if vocab_size == 0 || n_embd == 0 || n_head == 0 || n_layer == 0 || n_embd % n_head != 0 {
+        fail std.Malformed { at: 0 }
+    }
+    Gpt2Config {
+        vocab_size,
+        n_positions,
+        n_embd,
+        n_head,
+        n_layer,
+        layer_norm_epsilon: epsilon.to_f32(),
+        eos_token_id,
+        bos_token_id,
+    }
+}

@@ -1,0 +1,263 @@
+namespace artery
+
+pub struct Tokenizer {
+    pub vocab: Map<str, u64>
+    pub decoder: Vec<str>
+    pub ranks: Map<str, u64>
+}
+
+priv fn load_vocab(path: str) -> (Map<str, u64>, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text(path)?
+    let vocab: Map<str, u64> = Map.new()
+    let decoder: Vec<str> = Vec.new()
+    let cursor = std.json.Cursor.new(text)
+    loop {
+        match cursor.next_field()? {
+            .None => break,
+            .Some(field) => {
+                let token_id = field.value.as_u64()?
+                let token = field.key_str()?
+                vocab.insert(token.clone(), token_id)
+                if decoder.len() <= token_id {
+                    decoder.reserve(token_id + 1 - decoder.len())
+                    while decoder.len() <= token_id {
+                        decoder.push("")
+                    }
+                }
+                decoder[token_id] = token
+            },
+        }
+    }
+    (vocab, decoder)
+}
+
+priv fn load_merges(path: str) -> Map<str, u64> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    let ranks: Map<str, u64> = Map.new()
+    let rank: u64 = 0
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        ranks.insert(trimmed.clone(), rank)
+        rank += 1
+    }
+    ranks
+}
+
+pub fn load_tokenizer(dir: str) -> Tokenizer needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let (vocab, decoder) = load_vocab(std.path.join(dir, "vocab.json"))?
+    let ranks = load_merges(std.path.join(dir, "merges.txt"))?
+    Tokenizer { vocab, decoder, ranks }
+}
+
+pub fn byte_to_cp(byte: u8) -> u32 {
+    if (byte >= 33 && byte <= 126) || (byte >= 161 && byte <= 172) || byte >= 174 {
+        byte.to_u32()
+    } else if byte <= 32 {
+        256 + byte.to_u32()
+    } else if byte <= 160 {
+        162 + byte.to_u32()
+    } else {
+        323
+    }
+}
+
+pub fn cp_to_byte(codepoint: u32) -> u8 {
+    if codepoint < 256 {
+        codepoint.to_u8()
+    } else {
+        let offset = codepoint - 256
+        if offset <= 32 {
+            offset.to_u8()
+        } else if offset <= 66 {
+            (offset - 33 + 127).to_u8()
+        } else {
+            173
+        }
+    }
+}
+
+priv fn push_utf8(mut out: std.bytes.Bytes, codepoint: u32) {
+    if codepoint < 128 {
+        out.push_byte(codepoint.to_u8())
+    } else {
+        out.push_byte((192 | (codepoint >> 6)).to_u8())
+        out.push_byte((128 | (codepoint & 63)).to_u8())
+    }
+}
+
+pub fn mapped_word(bytes: [u8]) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    for byte in bytes {
+        push_utf8(mut out, byte_to_cp(byte))
+    }
+    out.to_str()?
+}
+
+// Character classes from GPT-2's pre-tokenizer regex:
+// 0 = whitespace, 1 = letter, 2 = number, 3 = other.
+priv fn char_class(codepoint: u32) -> u8 {
+    let character = std.text.Char(codepoint)
+    if std.text.is_whitespace(character) {
+        0
+    } else if std.text.is_alphabetic(character) {
+        1
+    } else if std.text.is_alphanumeric(character) {
+        2
+    } else {
+        3
+    }
+}
+
+priv fn contraction_end(text: str, start: u64) -> u64 {
+    let rest = text[start..text.len()]
+    for suffix in ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"] {
+        if rest.starts_with(suffix) {
+            return start + suffix.len()
+        }
+    }
+    start
+}
+
+priv fn class_run_end(text: str, start: u64, wanted_class: u8) -> u64 {
+    let end = start
+    while end < text.len() {
+        let character = std.text.decode_char(text, end)
+        if char_class(character.c) != wanted_class { break }
+        end += character.len
+    }
+    end
+}
+
+/// End of a whitespace run. A trailing whitespace character before non-whitespace text is
+/// left for the next token, matching GPT-2's regex.
+priv fn whitespace_end(text: str, start: u64) -> u64 {
+    let end = start
+    let previous = start
+    while end < text.len() {
+        let character = std.text.decode_char(text, end)
+        if char_class(character.c) != 0 { break }
+        previous = end
+        end += character.len
+    }
+    if end == text.len() || previous == start {
+        end
+    } else {
+        previous
+    }
+}
+
+/// End of the GPT-2 pre-tokenizer match starting at byte `start`.
+/// Mirrors: 's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+pub fn segment_end(text: str, start: u64) -> u64 {
+    let contraction = contraction_end(text, start)
+    if contraction != start {
+        return contraction
+    }
+
+    let first = std.text.decode_char(text, start)
+    let first_class = char_class(first.c)
+    let next_start = start + first.len
+
+    if first.c == ' ' && next_start < text.len() {
+        let next = std.text.decode_char(text, next_start)
+        let next_class = char_class(next.c)
+        if next_class != 0 {
+            return class_run_end(text, next_start, next_class)
+        }
+    }
+    if first_class == 0 {
+        whitespace_end(text, start)
+    } else {
+        class_run_end(text, start, first_class)
+    }
+}
+
+priv fn char_ends(text: str, mut ends: Vec<u64>) {
+    let index: u64 = 0
+    while index < text.len() {
+        let character = std.text.decode_char(text, index)
+        index += character.len
+        ends.push(index)
+    }
+}
+
+pub fn bpe_word(tokenizer: Tokenizer, word: str) -> Vec<u64> fails { std.Malformed } {
+    let boundaries: Vec<u64> = Vec.new()
+    char_ends(word, mut boundaries)
+    loop {
+        if boundaries.len() < 2 { break }
+        let best_rank = std.u64.MAX
+        let best_boundary = 0
+        let found = false
+        for index in 0..boundaries.len() - 1 {
+            let pair_start = if index == 0 { 0 } else { boundaries[index - 1] }
+            let pair_split = boundaries[index]
+            let pair_end = boundaries[index + 1]
+            let pair = std.text.concat(
+                std.text.concat(word[pair_start..pair_split], " "),
+                word[pair_split..pair_end],
+            )
+            match tokenizer.ranks.lookup_str(pair) {
+                .Some(rank) => {
+                    if rank < best_rank {
+                        best_rank = rank
+                        best_boundary = index
+                        found = true
+                    }
+                },
+                .None => {},
+            }
+        }
+        if !found { break }
+        let _ = boundaries.remove(best_boundary) ?? 0
+    }
+
+    let ids: Vec<u64> = Vec.new()
+    let start: u64 = 0
+    for end in boundaries {
+        let id: u64 = match tokenizer.vocab.lookup_str(word[start..end]) {
+            .Some(value) => value,
+            .None => fail std.Malformed { at: start },
+        }
+        ids.push(id)
+        start = end
+    }
+    ids
+}
+
+pub fn encode(tokenizer: Tokenizer, text: str) -> Vec<u64> fails { std.Malformed } {
+    let raw: [u8] = text
+    let ids: Vec<u64> = Vec.new()
+    let start: u64 = 0
+    while start < raw.len() {
+        let end = segment_end(text, start)
+        let word = mapped_word(raw[start..end])?
+        for id in bpe_word(tokenizer, word)? {
+            ids.push(id)
+        }
+        start = end
+    }
+    ids
+}
+
+pub fn decode_into(tokenizer: Tokenizer, id: u64, mut out: Vec<u8>) fails { std.Malformed } {
+    if id >= tokenizer.decoder.len() {
+        fail std.Malformed { at: 0 }
+    }
+    let token = tokenizer.decoder[id]
+    let index: u64 = 0
+    while index < token.len() {
+        let character = std.text.decode_char(token, index)
+        out.push(cp_to_byte(character.c))
+        index += character.len
+    }
+}
+
+pub fn decode(tokenizer: Tokenizer, ids: [u64]) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = Vec.new()
+    for id in ids {
+        decode_into(tokenizer, id, mut out)?
+    }
+    out
+}
